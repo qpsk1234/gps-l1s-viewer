@@ -3,7 +3,7 @@
 //   Unit GPS U190 on Grove (RX G1/TX G2). Both UARTs are listened to;
 //   the first source that produces valid NMEA becomes active.
 //   G key cycles AUTO -> CAP -> UNIT.
-// - Disaster report (MT43) list with badges like the reference UI,
+// - Disaster report (MT43) card list with a left navigation rail,
 //   Enter opens the full decoded text (all categories, region names
 //   included; tables generated from azarashi, MIT License).
 // - Sky plot, per-constellation C/N0 bars, status page.
@@ -83,20 +83,25 @@ static void setWindow(int x, int y, int w, int h) {
 static uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
   return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
 }
-// Palette matched to the reference disaster-report UI: deep blue
-// background, white text, cyan category badge, red "new" badge.
-static const uint16_t C_BG = 0x0A4A;      // deep blue
-static const uint16_t C_PANEL = 0x0C5B;   // header bar
-static const uint16_t C_SEL = 0x1B7E;     // selected row
-static const uint16_t C_LINE = 0x2C9F;    // separators
-static const uint16_t C_TEXT = 0xFFFF;
-static const uint16_t C_DIM = 0xBDF7;
-static const uint16_t C_ACCENT = 0x07FF;
-static const uint16_t C_BADGE = 0x2DDF;   // cyan badge
-static const uint16_t C_NEW = 0xE8A4;     // red badge
-static const uint16_t C_WARN = 0xFFE0;
-static const uint16_t C_BAD = 0xF800;
-static const uint16_t C_GOOD = 0x07E0;
+// Original palette: warm charcoal background, amber accent, teal
+// secondary. Category colours live on the card edge stripe instead
+// of filled badges.
+static const uint16_t C_BG = 0x1082;      // charcoal #101418 approx
+static const uint16_t C_RAIL = 0x0861;    // darker rail
+static const uint16_t C_CARD = 0x18A5;    // card surface
+static const uint16_t C_SEL = 0x21E7;     // selected card
+static const uint16_t C_LINE = 0x3186;    // hairlines
+static const uint16_t C_TEXT = 0xFF7D;    // warm white
+static const uint16_t C_DIM = 0x9D34;     // muted grey
+static const uint16_t C_ACCENT = 0xFDA8;  // amber
+static const uint16_t C_TEAL = 0x2E36;    // teal
+static const uint16_t C_WARN = 0xFDA8;
+static const uint16_t C_BAD = 0xE8A4;
+static const uint16_t C_GOOD = 0x2E36;
+// Per-category stripe colours (index = disaster category code).
+static const uint16_t CAT_COL[16] = {
+  0x9D34, 0xE8A4, 0xFDA8, 0xFD20, 0xF81F, 0x2DDF, 0x2DDF, 0x9D34,
+  0xFD20, 0xBDF7, 0x2E36, 0x2DDF, 0x07FF, 0x9D34, 0x2E36, 0x9D34};
 
 static void fillRect(int x, int y, int w, int h, uint16_t col) {
   if (x < 0) { w += x; x = 0; }
@@ -878,60 +883,73 @@ static int bestCn0All() {
     if (s.valid && now - s.seen < 15000 && s.cn0 > best) best = s.cn0;
   return best;
 }
+// Layout: 22px navigation rail on the left (page dots), content
+// starts at x=28. No top/bottom bars; the title sits on the
+// background with a short amber rule, hints are plain dim text.
+static const int CX = 28;             // content left edge
+static const int CW = W - CX - 4;     // content width
+
+static void drawRail() {
+  fillRect(0, 0, 22, H, C_RAIL);
+  drawText(4, 4, "QZ", C_ACCENT, C_RAIL);
+  drawText(4, 18, "L1S", C_DIM, C_RAIL);
+  for (int i = 0; i < 4; i++) {
+    int cy = 52 + i * 20;
+    if (i == page && !detailOpen) {
+      fillRect(6, cy - 5, 10, 10, C_ACCENT);
+      char b[2] = {(char)('1' + i), 0};
+      drawText(7, cy - 6, b, C_RAIL, C_ACCENT);
+    } else {
+      drawCircle(11, cy, 4, C_DIM);
+    }
+  }
+}
 static void drawHeader() {
-  fillRect(0, 0, W, 18, C_PANEL);
-  drawText(4, 2, detailOpen ? "災危通報 詳細" : PAGE_NAME[page], C_TEXT, C_PANEL);
-  // signal bars from the strongest satellite C/N0
+  drawRail();
+  const char *title = detailOpen ? "通報の詳細" : PAGE_NAME[page];
+  drawText(CX, 3, title, C_TEXT);
+  fillRect(CX, 19, 26, 2, C_ACCENT);
+  // strongest-satellite C/N0 as four small squares
   int best = bestCn0All();
   int bars = best >= 42 ? 4 : best >= 36 ? 3 : best >= 30 ? 2 : best > 0 ? 1 : 0;
-  int bx = 150;
-  for (int i = 0; i < 4; i++) {
-    int h = 4 + i * 3;
-    fillRect(bx + i * 5, 15 - h, 3, h, i < bars ? C_TEXT : C_LINE);
-  }
+  for (int i = 0; i < 4; i++)
+    fillRect(168 + i * 7, 12 - i * 2, 4, 3 + i * 2, i < bars ? C_TEAL : C_LINE);
   char buf[16];
   int jh = jstHour();
   if (jh >= 0) snprintf(buf, sizeof(buf), "%02d:%.2s", jh, utcTime + 3);
   else snprintf(buf, sizeof(buf), "--:--");
-  drawText(176, 2, buf, C_TEXT, C_PANEL);
-  // battery outline; fill from ADC G10 (divided by 2) when plausible
-  int mv = analogReadMilliVolts(10) * 2;
-  fillRect(218, 4, 16, 9, C_PANEL);
-  fillRect(218, 4, 16, 1, C_TEXT); fillRect(218, 12, 16, 1, C_TEXT);
-  fillRect(218, 4, 1, 9, C_TEXT); fillRect(233, 4, 1, 9, C_TEXT);
-  fillRect(235, 6, 2, 5, C_TEXT);
-  if (mv > 3000 && mv < 4500) {
-    int pct = (mv - 3300) * 100 / 900;
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    fillRect(220, 6, 12 * pct / 100, 5, pct < 20 ? C_NEW : C_GOOD);
-  }
-  fillRect(0, 18, W, 1, C_LINE);
+  drawText(W - textWidth(buf) - 4, 3, buf, C_DIM);
 }
 static void drawFooter(const char *s) {
-  fillRect(0, H - 16, W, 16, C_PANEL);
-  drawTextClip(4, H - 15, s, W - 8, C_DIM, C_PANEL);
+  drawTextClip(CX, H - 15, s, CW, C_DIM);
 }
-static void drawBadge(int x, int y, const char *s, uint16_t col) {
-  int w = textWidth(s) + 6;
-  fillRect(x, y, w, 15, col);
-  drawText(x + 3, y + 1, s, 0xFFFF, col);
+// Card with a category-coloured edge stripe; selected cards get an
+// amber outline instead of a filled highlight row.
+static void drawCard(int y, int h, uint16_t stripe, bool sel) {
+  fillRect(CX, y, CW, h, sel ? C_SEL : C_CARD);
+  fillRect(CX, y, 4, h, stripe);
+  if (sel) {
+    fillRect(CX, y, CW, 1, C_ACCENT);
+    fillRect(CX, y + h - 1, CW, 1, C_ACCENT);
+    fillRect(CX + CW - 1, y, 1, h, C_ACCENT);
+  }
 }
 
 static void drawL1sList() {
   int shown = l1sCount < 8 ? l1sCount : 8;
   if (shown == 0) {
-    drawText(4, 30, "災危通報はまだ受信していません", C_DIM);
+    drawCard(28, 62, C_TEAL, false);
+    drawText(CX + 10, 36, "まだ受信していません", C_TEXT, C_CARD);
     char buf[64];
-    snprintf(buf, sizeof(buf), "QZQSMハートビート %s ヌル%d件",
+    snprintf(buf, sizeof(buf), "QZQSM %s / ヌル %d件",
              lastQzqsmMs ? "受信中" : "未受信", l1sNull);
-    drawText(4, 50, buf, lastQzqsmMs ? C_GOOD : C_WARN);
-    drawText(4, 70, "屋外か窓際でみちびきを捕捉してください", C_DIM);
+    drawText(CX + 10, 54, buf, lastQzqsmMs ? C_GOOD : C_WARN, C_CARD);
+    drawTextClip(CX + 10, 72, "屋外か窓際でみちびきを捕捉してください",
+                 CW - 14, C_DIM, C_CARD);
     return;
   }
   if (l1sSel >= shown) l1sSel = shown - 1;
   if (l1sSel < 0) l1sSel = 0;
-  // 3 rows visible, keep the selection in view
   static int top = 0;
   if (l1sSel < top) top = l1sSel;
   if (l1sSel > top + 2) top = l1sSel - 2;
@@ -939,15 +957,24 @@ static void drawL1sList() {
   for (int r = 0; r < 3 && top + r < shown; r++) {
     int i = top + r;
     const L1sMsg &m = l1sHist[i];
-    int y = 20 + r * 33;
-    uint16_t bg = i == l1sSel ? C_SEL : C_BG;
-    fillRect(0, y, W, 32, bg);
+    int y = 25 + r * 32;
+    bool sel = i == l1sSel;
+    uint16_t bg = sel ? C_SEL : C_CARD;
+    uint16_t stripe = m.mt == 43 ? CAT_COL[m.dc & 15] : C_ACCENT;
+    drawCard(y, 29, stripe, sel);
     const char *cat = m.mt == 43
         ? dcrText(DCR_disaster_category, m.dc, tmp, sizeof(tmp)) : "DCX";
-    drawBadge(4, y + 1, cat, C_BADGE);
-    int bx = 4 + textWidth(cat) + 9;
-    if (m.isNew) { drawBadge(bx, y + 1, "新", C_NEW); bx += textWidth("新") + 9; }
-    if (m.rc == 7) drawBadge(bx, y + 1, "訓練", C_WARN);
+    drawText(CX + 9, y + 1, cat, stripe, bg);
+    int tx = CX + 9 + textWidth(cat) + 8;
+    if (m.rc == 7) {  // training: outlined tag, not a filled badge
+      int w = textWidth("訓練") + 6;
+      fillRect(tx, y + 2, w, 1, C_WARN);
+      fillRect(tx, y + 15, w, 1, C_WARN);
+      fillRect(tx, y + 2, 1, 14, C_WARN);
+      fillRect(tx + w - 1, y + 2, 1, 14, C_WARN);
+      drawText(tx + 3, y + 2, "訓練", C_WARN, bg);
+      tx += w + 6;
+    }
     if (m.mt == 43) {
       int jh = (m.hour + 9) % 24;
       snprintf(buf, sizeof(buf), "%d/%d %02d:%02d", m.month, m.day, jh, m.minute);
@@ -955,10 +982,14 @@ static void drawL1sList() {
       snprintf(buf, sizeof(buf), "%lu分前",
                (unsigned long)((millis() - m.recvMs) / 60000));
     }
-    drawText(W - textWidth(buf) - 4, y + 1, buf, C_DIM, bg);
+    int dateX = W - textWidth(buf) - 8;
+    if (m.isNew) {  // amber dot + NEW, right-aligned before the date
+      fillRect(dateX - 34, y + 6, 5, 5, C_ACCENT);
+      drawText(dateX - 27, y + 1, "NEW", C_ACCENT, bg);
+    }
+    drawText(dateX, y + 1, buf, C_DIM, bg);
     buildSummary(m, buf, sizeof(buf));
-    drawTextClip(4, y + 17, buf, W - 8, C_TEXT, bg);
-    fillRect(0, y + 32, W, 1, C_LINE);
+    drawTextClip(CX + 9, y + 15, buf, CW - 14, C_TEXT, bg);
   }
 }
 
@@ -975,7 +1006,7 @@ static int wrapDetail() {
       const char *start = p;
       uint32_t cp = nextUtf8(p);
       int cw = cp < 0x80 ? 8 : 15;
-      if (w + cw > W - 8) { p = start; break; }
+      if (w + cw > CW - 16) { p = start; break; }
       while (start < p && o < 124) dst[o++] = *start++;
       w += cw;
     }
@@ -988,26 +1019,35 @@ static int wrapDetail() {
 static void drawDetail() {
   int shown = l1sCount < 8 ? l1sCount : 8;
   if (shown == 0) { detailOpen = false; return; }
-  buildDetail(l1sHist[l1sSel], detailText, sizeof(detailText));
+  const L1sMsg &m = l1sHist[l1sSel];
+  drawCard(25, 90, m.mt == 43 ? CAT_COL[m.dc & 15] : C_ACCENT, false);
+  buildDetail(m, detailText, sizeof(detailText));
   int n = wrapDetail();
-  int visible = 6;
+  int visible = 5;
   if (detailScroll > n - visible) detailScroll = n - visible;
   if (detailScroll < 0) detailScroll = 0;
   for (int i = 0; i < visible && detailScroll + i < n; i++)
-    drawTextClip(4, 22 + i * 16, detailLineBuf[detailScroll + i], W - 8, C_TEXT);
+    drawTextClip(CX + 9, 30 + i * 16, detailLineBuf[detailScroll + i],
+                 CW - 14, C_TEXT, C_CARD);
+  // scroll thumb on the card's right edge
+  if (n > visible) {
+    int th = 84 * visible / n;
+    int ty = 28 + (84 - th) * detailScroll / (n - visible);
+    fillRect(W - 7, ty, 3, th, C_ACCENT);
+  }
   char buf[32];
-  snprintf(buf, sizeof(buf), "%d/%d行", detailScroll + 1, n);
-  drawText(W - textWidth(buf) - 4, H - 32, buf, C_DIM);
+  snprintf(buf, sizeof(buf), "%d / %d行", detailScroll + 1, n);
+  drawText(W - textWidth(buf) - 4, H - 31, buf, C_DIM);
 }
 
 static void drawSky() {
-  int cx = 62, cy = 70, r = 46;
+  int cx = 84, cy = 72, r = 44;
   drawCircle(cx, cy, r, C_DIM);
   drawCircle(cx, cy, r * 2 / 3, C_LINE);
   drawCircle(cx, cy, r / 3, C_LINE);
   drawLine(cx - r, cy, cx + r, cy, C_LINE);
   drawLine(cx, cy - r, cx, cy + r, C_LINE);
-  drawText(cx - 4, cy - r - 15, "N", C_DIM);
+  drawText(cx - 4, cy - r - 15, "N", C_ACCENT);
   uint32_t now = millis();
   for (auto &s : sats) {
     if (!s.valid || now - s.seen >= 15000 || s.elev > 90) continue;
@@ -1019,21 +1059,23 @@ static void drawSky() {
     char b[6]; snprintf(b, sizeof(b), "%d", s.prn);
     drawText(x - textWidth(b) / 2, y - 6, b, 0x0000, col);
   }
-  int x = 122, y = 24;
+  int x = 140, y = 26;
   char buf[64];
-  snprintf(buf, sizeof(buf), "測位 %s 使用%d機", fixQuality > 0 ? "OK" : "NG", satsUsed);
-  drawText(x, y, buf, fixQuality > 0 ? C_GOOD : C_WARN); y += 16;
+  snprintf(buf, sizeof(buf), "測位 %s", fixQuality > 0 ? "OK" : "NG");
+  drawText(x, y, buf, fixQuality > 0 ? C_GOOD : C_WARN); y += 14;
+  snprintf(buf, sizeof(buf), "使用 %d機", satsUsed);
+  drawText(x, y, buf, C_TEXT); y += 14;
   snprintf(buf, sizeof(buf), "HDOP %.1f", hdop);
-  drawText(x, y, buf, C_TEXT); y += 16;
+  drawText(x, y, buf, C_DIM); y += 15;
   for (int sys = 0; sys < SYS_QZSS + 1; sys++) {
     int best; int n = countSys(sys, &best);
     fillRect(x, y + 3, 8, 8, SYS_COL[sys]);
     snprintf(buf, sizeof(buf), "%s %d機 %ddB", SYS_NAME[sys], n, best);
-    drawText(x + 12, y, buf, C_TEXT); y += 15;
+    drawText(x + 12, y, buf, C_TEXT); y += 13;
   }
 }
 static void drawBars() {
-  int y = 22;
+  int y = 26;
   uint32_t now = millis();
   for (int sys = 0; sys < SYS_QZSS + 1 && y < H - 40; sys++) {
     Sat *list[24]; int n = 0;
@@ -1044,9 +1086,9 @@ static void drawBars() {
         if (list[j]->cn0 > list[i]->cn0) { Sat *t = list[i]; list[i] = list[j]; list[j] = t; }
     char buf[32];
     snprintf(buf, sizeof(buf), "%s %d", SYS_NAME[sys], n);
-    drawText(4, y, buf, SYS_COL[sys]);
-    int x = 52;
-    for (int i = 0; i < n && i < 12; i++) {
+    drawText(CX, y, buf, SYS_COL[sys]);
+    int x = CX + 48;
+    for (int i = 0; i < n && i < 10; i++) {
       int hgt = list[i]->cn0 * 14 / 50;
       if (hgt > 14) hgt = 14;
       if (hgt < 1 && list[i]->cn0 > 0) hgt = 1;
@@ -1058,33 +1100,34 @@ static void drawBars() {
 }
 static void drawStatus() {
   char buf[96];
-  int y = 24;
+  int y = 26;
+  drawCard(25, 90, C_TEAL, false);
   snprintf(buf, sizeof(buf), "GPS接続 %s (Gキーで切替)",
            srcMode == 0 ? "自動" : sources[srcMode - 1].name);
-  drawText(4, y, buf, C_TEXT); y += 16;
+  drawText(CX + 9, y, buf, C_TEXT, C_CARD); y += 16;
   for (int i = 0; i < 2; i++) {
     uint32_t age = sources[i].lastNmeaMs ? (millis() - sources[i].lastNmeaMs) / 1000 : 9999;
     snprintf(buf, sizeof(buf), "%s RX G%d TX G%d %s%s",
              sources[i].name, sources[i].rx, sources[i].tx,
              age < 5 ? "受信中" : "無信号",
              i == activeSrc ? " 使用中" : "");
-    drawText(4, y, buf, age < 5 ? C_GOOD : C_DIM); y += 16;
+    drawText(CX + 9, y, buf, age < 5 ? C_GOOD : C_DIM, C_CARD); y += 16;
   }
   snprintf(buf, sizeof(buf), "緯度 %.6f 経度 %.6f", lat, lon);
-  drawTextClip(4, y, buf, W - 8, C_TEXT); y += 16;
+  drawTextClip(CX + 9, y, buf, CW - 14, C_TEXT, C_CARD); y += 16;
   snprintf(buf, sizeof(buf), "高度 %.1fm 測位%s 使用%d機", alt,
            fixQuality > 0 ? "OK" : "NG", satsUsed);
-  drawText(4, y, buf, C_TEXT); y += 16;
+  drawText(CX + 9, y, buf, C_TEXT, C_CARD); y += 16;
   snprintf(buf, sizeof(buf), "L1S 受信%d件 ヌル%d 不良%d", l1sCount, l1sNull, l1sBad);
-  drawText(4, y, buf, C_TEXT); y += 16;
-  if (fwVersion[0]) { drawText(4, y, fwVersion, C_DIM); y += 16; }
-  if (statusMsg[0]) drawTextClip(4, y, statusMsg, W - 8, C_WARN);
+  drawText(CX + 9, y, buf, C_TEXT, C_CARD); y += 16;
+  if (fwVersion[0]) drawText(CX + 9, y, fwVersion, C_DIM, C_CARD);
+  if (statusMsg[0]) drawTextClip(CX, H - 31, statusMsg, CW, C_WARN);
 }
 static void drawHelp() {
-  fillRect(14, 22, W - 28, 92, C_PANEL);
-  fillRect(14, 22, W - 28, 1, C_ACCENT);
-  int y = 26;
-  drawText(20, y, "キー操作", C_ACCENT, C_PANEL); y += 16;
+  fillRect(34, 24, W - 44, 88, C_CARD);
+  fillRect(34, 24, 4, 88, C_ACCENT);
+  int y = 28;
+  drawText(46, y, "キー操作", C_ACCENT, C_CARD); y += 16;
   const char *lines[] = {
     "上下: 選択・スクロール",
     "左右/Tab: 画面切替",
@@ -1092,14 +1135,14 @@ static void drawHelp() {
     "Esc/Bksp: 戻る",
     "G: GPS切替 H: 説明 R: 反転",
   };
-  for (auto *s : lines) { drawText(20, y, s, C_TEXT, C_PANEL); y += 15; }
+  for (auto *s : lines) { drawText(46, y, s, C_TEXT, C_CARD); y += 14; }
 }
 static void draw() {
   fillRect(0, 0, W, H, C_BG);
   drawHeader();
   if (detailOpen) {
     drawDetail();
-    drawFooter("上下:スクロール Esc:戻る");
+    drawFooter("上下 スクロール / Esc 戻る");
   } else {
     switch (page) {
       case 0: drawL1sList(); break;
@@ -1107,8 +1150,8 @@ static void draw() {
       case 2: drawBars(); break;
       default: drawStatus(); break;
     }
-    if (page == 0) drawFooter("Enter:読む Tab:受信の状態 H:説明");
-    else drawFooter("左右/Tab:画面 G:GPS切替 H:説明");
+    if (page == 0) drawFooter("Enter 詳細 / Tab 画面 / H 説明");
+    else drawFooter("左右・Tab 画面 / G GPS / H 説明");
   }
   if (helpOpen) drawHelp();
 }
