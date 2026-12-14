@@ -1,0 +1,1212 @@
+// Cardputer Adv GPS / QZSS L1S viewer for M5Launcher.
+// - Dual AT6668 sources: Cap LoRa-1262 (RX G15/TX G13) and
+//   Unit GPS U190 on Grove (RX G1/TX G2). Both UARTs are listened to;
+//   the first source that produces valid NMEA becomes active.
+//   G key cycles AUTO -> CAP -> UNIT.
+// - Disaster report (MT43) list with badges like the reference UI,
+//   Enter opens the full decoded text (all categories, region names
+//   included; tables generated from azarashi, MIT License).
+// - Sky plot, per-constellation C/N0 bars, status page.
+// - No Wi-Fi/BLE, no data partition: fits beside Meshtastic in
+//   M5Launcher (see README for the measured size).
+//
+// Keyboard: TCA8418 event byte, bit7 = press. Raw key number K
+// (1-based) -> wiring row/col -> physical 4x14 grid, following the
+// M5Cardputer library remap:
+//   k = K-1; tr = k/10; tc = k%10;
+//   row = tc % 4; col = tr*2 + (tc > 3)
+// Physical grid (row, col):
+//   row0: ` 1 2 3 4 5 6 7 8 9 0 - = Bksp
+//   row1: Tab q w e r t y u i o p [ ] backslash
+//   row2: Fn Shift a s d f g h j k l ; ' Enter
+//   row3: Ctrl Opt Alt z x c v b n m , . / Space
+// Arrow diamond is Fn+; (up) Fn+, (left) Fn+. (down) Fn+/ (right);
+// the plain ; , . / keys are accepted as arrows too.
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <math.h>
+#include <stdarg.h>
+#include "font_subset.h"
+#include "dcr_tables.h"
+
+// ---------------- display (ST7789V2 240x135) ----------------
+static const int PIN_BL = 38, PIN_RST = 33, PIN_DC = 34;
+static const int PIN_MOSI = 35, PIN_SCK = 36, PIN_CS = 37;
+static const int W = 240, H = 135;
+static SPIClass spi(HSPI);
+static bool flipped = false;
+
+static void lcdCmd(uint8_t c) {
+  digitalWrite(PIN_DC, LOW); digitalWrite(PIN_CS, LOW);
+  spi.transfer(c); digitalWrite(PIN_CS, HIGH);
+}
+static void lcdData(const uint8_t *d, size_t n) {
+  digitalWrite(PIN_DC, HIGH); digitalWrite(PIN_CS, LOW);
+  spi.writeBytes(d, n); digitalWrite(PIN_CS, HIGH);
+}
+static void lcdData1(uint8_t d) { lcdData(&d, 1); }
+
+static void lcdInit() {
+  pinMode(PIN_BL, OUTPUT); digitalWrite(PIN_BL, LOW);
+  pinMode(PIN_RST, OUTPUT); pinMode(PIN_DC, OUTPUT); pinMode(PIN_CS, OUTPUT);
+  digitalWrite(PIN_CS, HIGH);
+  spi.begin(PIN_SCK, -1, PIN_MOSI, PIN_CS);
+  spi.setFrequency(40000000);
+  digitalWrite(PIN_RST, HIGH); delay(10);
+  digitalWrite(PIN_RST, LOW); delay(10);
+  digitalWrite(PIN_RST, HIGH); delay(120);
+  lcdCmd(0x01); delay(120);                 // SWRESET
+  lcdCmd(0x11); delay(120);                 // SLPOUT
+  lcdCmd(0x3A); lcdData1(0x55);             // COLMOD 16bpp
+  lcdCmd(0x36); lcdData1(0x60);             // MADCTL MV|MX (landscape)
+  lcdCmd(0x21);                             // INVON (IPS panel)
+  lcdCmd(0x13);                             // NORON
+  lcdCmd(0x29); delay(20);                  // DISPON
+  digitalWrite(PIN_BL, HIGH);
+}
+static void lcdFlip() {
+  flipped = !flipped;
+  lcdCmd(0x36); lcdData1(flipped ? 0xA0 : 0x60);  // MV|MY vs MV|MX
+}
+static void setWindow(int x, int y, int w, int h) {
+  int xo = 40, yo = flipped ? 52 : 53;
+  uint8_t c[4] = {(uint8_t)((x + xo) >> 8), (uint8_t)(x + xo),
+                  (uint8_t)((x + xo + w - 1) >> 8), (uint8_t)(x + xo + w - 1)};
+  uint8_t r[4] = {(uint8_t)((y + yo) >> 8), (uint8_t)(y + yo),
+                  (uint8_t)((y + yo + h - 1) >> 8), (uint8_t)(y + yo + h - 1)};
+  lcdCmd(0x2A); lcdData(c, 4);
+  lcdCmd(0x2B); lcdData(r, 4);
+  lcdCmd(0x2C);
+}
+static uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
+  return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+}
+// Palette matched to the reference disaster-report UI: deep blue
+// background, white text, cyan category badge, red "new" badge.
+static const uint16_t C_BG = 0x0A4A;      // deep blue
+static const uint16_t C_PANEL = 0x0C5B;   // header bar
+static const uint16_t C_SEL = 0x1B7E;     // selected row
+static const uint16_t C_LINE = 0x2C9F;    // separators
+static const uint16_t C_TEXT = 0xFFFF;
+static const uint16_t C_DIM = 0xBDF7;
+static const uint16_t C_ACCENT = 0x07FF;
+static const uint16_t C_BADGE = 0x2DDF;   // cyan badge
+static const uint16_t C_NEW = 0xE8A4;     // red badge
+static const uint16_t C_WARN = 0xFFE0;
+static const uint16_t C_BAD = 0xF800;
+static const uint16_t C_GOOD = 0x07E0;
+
+static void fillRect(int x, int y, int w, int h, uint16_t col) {
+  if (x < 0) { w += x; x = 0; }
+  if (y < 0) { h += y; y = 0; }
+  if (x + w > W) w = W - x;
+  if (y + h > H) h = H - y;
+  if (w <= 0 || h <= 0) return;
+  setWindow(x, y, w, h);
+  static uint8_t buf[480];
+  uint8_t hi = col >> 8, lo = col & 0xFF;
+  for (int i = 0; i < 240; i++) { buf[2 * i] = hi; buf[2 * i + 1] = lo; }
+  digitalWrite(PIN_DC, HIGH); digitalWrite(PIN_CS, LOW);
+  int total = w * h;
+  while (total > 0) {
+    int n = total > 240 ? 240 : total;
+    spi.writeBytes(buf, n * 2);
+    total -= n;
+  }
+  digitalWrite(PIN_CS, HIGH);
+}
+static void drawPixel(int x, int y, uint16_t col) { fillRect(x, y, 1, 1, col); }
+static void drawLine(int x0, int y0, int x1, int y1, uint16_t col) {
+  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+  int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1, err = dx + dy;
+  for (;;) {
+    drawPixel(x0, y0, col);
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x0 += sx; }
+    if (e2 <= dx) { err += dx; y0 += sy; }
+  }
+}
+static void drawCircle(int cx, int cy, int r, uint16_t col) {
+  int x = r, y = 0, err = 1 - r;
+  while (x >= y) {
+    drawPixel(cx + x, cy + y, col); drawPixel(cx - x, cy + y, col);
+    drawPixel(cx + x, cy - y, col); drawPixel(cx - x, cy - y, col);
+    drawPixel(cx + y, cy + x, col); drawPixel(cx - y, cy + x, col);
+    drawPixel(cx + y, cy - x, col); drawPixel(cx - y, cy - x, col);
+    y++;
+    if (err < 0) err += 2 * y + 1;
+    else { x--; err += 2 * (y - x) + 1; }
+  }
+}
+
+// UTF-8 text with the generated subset font (14px cells, ASCII 8px).
+static uint32_t nextUtf8(const char *&p) {
+  uint8_t c = (uint8_t)*p++;
+  if (c < 0x80) return c;
+  if ((c & 0xE0) == 0xC0) { uint32_t v = c & 0x1F; v = (v << 6) | (*p++ & 0x3F); return v; }
+  if ((c & 0xF0) == 0xE0) {
+    uint32_t v = c & 0x0F;
+    v = (v << 6) | (*p++ & 0x3F); v = (v << 6) | (*p++ & 0x3F); return v;
+  }
+  return '?';
+}
+static const FontGlyph *findGlyph(uint32_t cp) {
+  int lo = 0, hi = FONT_GLYPH_COUNT - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) / 2;
+    if (FONT_GLYPHS[mid].cp == cp) return &FONT_GLYPHS[mid];
+    if (FONT_GLYPHS[mid].cp < cp) lo = mid + 1; else hi = mid - 1;
+  }
+  return nullptr;
+}
+static int textWidth(const char *s) {
+  int w = 0;
+  while (*s) { uint32_t cp = nextUtf8(s); w += cp < 0x80 ? 8 : 15; }
+  return w;
+}
+static void drawText(int x, int y, const char *s, uint16_t col, uint16_t bg = C_BG) {
+  while (*s) {
+    uint32_t cp = nextUtf8(s);
+    int cw = cp < 0x80 ? 8 : 15;
+    const FontGlyph *g = findGlyph(cp);
+    if (g) {
+      int gw = cp < 0x80 ? 8 : 14;
+      setWindow(x, y, gw, 14);
+      static uint8_t buf[14 * 14 * 2];
+      int o = 0;
+      for (int row = 0; row < 14; row++) {
+        uint16_t bits = pgm_read_word(&g->rows[row]);
+        for (int px = 0; px < gw; px++) {
+          uint16_t c = (bits & (0x8000 >> px)) ? col : bg;
+          buf[o++] = c >> 8; buf[o++] = c & 0xFF;
+        }
+      }
+      digitalWrite(PIN_DC, HIGH); digitalWrite(PIN_CS, LOW);
+      spi.writeBytes(buf, o);
+      digitalWrite(PIN_CS, HIGH);
+    }
+    x += cw;
+    if (x > W) break;
+  }
+}
+// Draw text clipped to maxW pixels; appends an ellipsis when cut.
+static void drawTextClip(int x, int y, const char *s, int maxW,
+                         uint16_t col, uint16_t bg = C_BG) {
+  char buf[160];
+  int o = 0, w = 0;
+  const char *p = s;
+  bool cut = false;
+  while (*p) {
+    const char *start = p;
+    uint32_t cp = nextUtf8(p);
+    int cw = cp < 0x80 ? 8 : 15;
+    if (w + cw > maxW - 8) { cut = true; break; }
+    while (start < p && o < (int)sizeof(buf) - 8) buf[o++] = *start++;
+    w += cw;
+  }
+  if (cut) { memcpy(buf + o, "…", 3); o += 3; }
+  buf[o] = 0;
+  drawText(x, y, buf, col, bg);
+}
+
+// ---------------- GPS state ----------------
+enum Sys { SYS_GPS, SYS_GLO, SYS_GAL, SYS_BDS, SYS_QZSS, SYS_OTHER, SYS_COUNT };
+static const char *SYS_NAME[SYS_COUNT] = {"GPS", "GLO", "GAL", "BDS", "QZSS", "OTH"};
+static const uint16_t SYS_COL[SYS_COUNT] = {0x07FF, 0xF81F, 0xFFE0, 0x07E0, 0xFD20, 0x9CF3};
+struct Sat { uint8_t sys, prn, elev, cn0; uint16_t azim; uint32_t seen; bool valid; };
+static Sat sats[96];
+static int fixQuality = 0, satsUsed = 0;
+static double lat = 0, lon = 0, alt = 0, hdop = 0;
+static char utcTime[12] = "--:--:--";
+static char fwVersion[24] = "";
+
+static int jstHour() {  // JST hour from UTC time string, -1 if unknown
+  if (utcTime[0] == '-') return -1;
+  return (atoi(utcTime) + 9) % 24;
+}
+
+// ---------------- L1S messages ----------------
+struct L1sMsg {
+  uint8_t mt, sat, rc, dc, infoType;
+  uint8_t month, day, hour, minute;  // report time, UTC
+  bool isNew;
+  uint32_t recvMs;
+  uint8_t frame[32];                 // 250-bit frame, MSB first
+  char hex[64];
+};
+static L1sMsg l1sHist[8];
+static int l1sCount = 0;             // total non-null frames received
+static int l1sNull = 0, l1sBad = 0;
+static uint32_t lastQzqsmMs = 0, lastFrameMs = 0;
+static int l1sSel = 0;
+
+static int getBits(const uint8_t *f, int start, int n) {
+  int v = 0;
+  for (int i = 0; i < n; i++) {
+    int p = start + i;
+    v = (v << 1) | ((f[p >> 3] >> (7 - (p & 7))) & 1);
+  }
+  return v;
+}
+static uint64_t getBits64(const uint8_t *f, int start, int n) {
+  uint64_t v = 0;
+  for (int i = 0; i < n; i++) {
+    int p = start + i;
+    v = (v << 1) | ((f[p >> 3] >> (7 - (p & 7))) & 1);
+  }
+  return v;
+}
+static const char *dcrLookup(const DcrTable &t, uint64_t code) {
+  int lo = 0, hi = t.count - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) / 2;
+    uint64_t c = t.entries[mid].code;
+    if (c == code) return (const char *)pgm_read_ptr(&t.entries[mid].text);
+    if (c < code) lo = mid + 1; else hi = mid - 1;
+  }
+  return nullptr;
+}
+// Table text, or a fallback buffer with the raw code.
+static const char *dcrText(const DcrTable &t, uint64_t code, char *buf, size_t n) {
+  const char *s = dcrLookup(t, code);
+  if (s) return s;
+  snprintf(buf, n, "コード%llu", (unsigned long long)code);
+  return buf;
+}
+
+struct TextBuf {
+  char *buf; int cap, len;
+  void add(const char *fmt, ...) {
+    if (len >= cap - 1) return;
+    va_list ap; va_start(ap, fmt);
+    int w = vsnprintf(buf + len, cap - len, fmt, ap);
+    va_end(ap);
+    if (w > 0) len += w < cap - len ? w : cap - len - 1;
+  }
+  void line(const char *s) { add("%s\n", s); }
+};
+
+// "12日17時35分" style for a day/hour/minute field (UTC -> JST shown
+// only for the report time; inner fields keep the raw day/time).
+static void fmtDayTime(TextBuf &t, const uint8_t *f, int slider) {
+  int d = getBits(f, slider, 5), h = getBits(f, slider + 5, 5),
+      mi = getBits(f, slider + 10, 6);
+  if (d >= 1 && d <= 31 && h <= 23 && mi <= 59)
+    t.add("%d日%02d:%02d UTC", d, h, mi);
+  else
+    t.add("時刻不明");
+}
+static void fmtLatLon(TextBuf &t, const uint8_t *f, int slider) {
+  int ns = getBits(f, slider, 1), ld = getBits(f, slider + 1, 7),
+      lm = getBits(f, slider + 8, 6), ls = getBits(f, slider + 14, 6);
+  int ew = getBits(f, slider + 20, 1), od = getBits(f, slider + 21, 8),
+      om = getBits(f, slider + 29, 6), os = getBits(f, slider + 35, 6);
+  t.add("%s%d度%d分%d秒 %s%d度%d分%d秒",
+        ns ? "南緯" : "北緯", ld, lm, ls, ew ? "西経" : "東経", od, om, os);
+}
+static void addNotifications(TextBuf &t, const uint8_t *f, int slider) {
+  char tmp[48];
+  for (int i = 0; i < 3; i++) {
+    int co = getBits(f, slider + i * 9, 9);
+    if (co == 0) break;
+    t.line(dcrText(DCR_notification_on_disaster_prevention, co, tmp, sizeof(tmp)));
+  }
+}
+static void addLocalGovernments(TextBuf &t, const uint8_t *f, int slider,
+                                int count, int stride) {
+  char tmp[64];
+  for (int i = 0; i < count; i++) {
+    int off = slider + i * stride;
+    if (getBits(f, off + stride - 23, 23) == 0 &&
+        getBits(f, off, stride > 23 ? stride - 23 : 1) == 0)
+      break;
+    int lg = getBits(f, off + stride - 23, 23);
+    if (lg == 0) break;
+    t.add("対象地域 %s\n", dcrText(DCR_local_government, lg, tmp, sizeof(tmp)));
+  }
+}
+
+// Full decoded text of an MT43 report (detail page).
+static void buildDetail(const L1sMsg &m, char *out, int cap) {
+  TextBuf t{out, cap, 0};
+  out[0] = 0;
+  char tmp[64], tmp2[64];
+  if (m.mt != 43) {
+    t.add("DCX 危機管理通報 MT%d\n", m.mt);
+    t.add("衛星ID %d\n", m.sat);
+    t.line("Lアラート等のDCX通報です");
+    t.add("受信 %lu秒前\n", (unsigned long)((millis() - m.recvMs) / 1000));
+    t.add("原文 %.32s\n%s\n", m.hex, m.hex + 32);
+    return;
+  }
+  const uint8_t *f = m.frame;
+  t.add("防災気象情報(%s)(%s)(%s)\n",
+        dcrText(DCR_disaster_category, m.dc, tmp, sizeof(tmp)),
+        dcrText(DCR_information_type, m.infoType, tmp2, sizeof(tmp2)),
+        dcrLookup(DCR_report_classification, m.rc)
+            ? dcrLookup(DCR_report_classification, m.rc) : "区分不明");
+  if (m.rc == 7) t.line("*** これは訓練です ***");
+  if (m.infoType == 2) t.line("*** 取り消しされました ***");
+  int jh = (m.hour + 9) % 24;
+  t.add("発表 %d月%d日 %02d:%02d JST\n", m.month, m.day, jh, m.minute);
+  t.line("");
+
+  switch (m.dc) {
+    case 1: {  // Earthquake Early Warning
+      t.line("緊急地震速報");
+      addNotifications(t, f, 53);
+      t.add("発生時刻 "); fmtDayTime(t, f, 80); t.line("");
+      t.add("震源 %s\n", dcrText(DCR_epicenter_and_hypocenter,
+                                 getBits(f, 112, 10), tmp, sizeof(tmp)));
+      t.add("深さ %s\n", dcrText(DCR_depth_of_hypocenter,
+                                 getBits(f, 96, 9), tmp, sizeof(tmp)));
+      t.add("マグニチュード %s\n", dcrText(DCR_eew_magnitude,
+                                           getBits(f, 105, 7), tmp, sizeof(tmp)));
+      t.add("予想震度 %s〜%s\n",
+            dcrText(DCR_seismic_intensity_lower_limit, getBits(f, 122, 4), tmp, sizeof(tmp)),
+            dcrText(DCR_seismic_intensity_upper_limit, getBits(f, 126, 4), tmp2, sizeof(tmp2)));
+      int lgll = getBits(f, 47, 3), lgul = getBits(f, 50, 3);
+      if (lgll || lgul)
+        t.add("長周期地震動階級 %s〜%s\n",
+              dcrText(DCR_long_period_ground_motion_lower_limit, lgll, tmp, sizeof(tmp)),
+              dcrText(DCR_long_period_ground_motion_upper_limit, lgul, tmp2, sizeof(tmp2)));
+      t.line("対象地域");
+      for (int i = 0; i < 80; i++)
+        if (getBits(f, 130 + i, 1))
+          t.add(" %s\n", dcrText(DCR_eew_forecast_region, i + 1, tmp, sizeof(tmp)));
+      break;
+    }
+    case 2: {  // Hypocenter
+      t.line("震源に関する情報");
+      addNotifications(t, f, 53);
+      t.add("発生時刻 "); fmtDayTime(t, f, 80); t.line("");
+      t.add("震源 %s\n", dcrText(DCR_epicenter_and_hypocenter,
+                                 getBits(f, 112, 10), tmp, sizeof(tmp)));
+      t.add("深さ %s\n", dcrText(DCR_depth_of_hypocenter,
+                                 getBits(f, 96, 9), tmp, sizeof(tmp)));
+      t.add("マグニチュード %s\n", dcrText(DCR_hypocenter_magnitude,
+                                           getBits(f, 105, 7), tmp, sizeof(tmp)));
+      t.add("震源位置 "); fmtLatLon(t, f, 122); t.line("");
+      break;
+    }
+    case 3: {  // Seismic intensity
+      t.line("震度に関する情報");
+      t.add("発生時刻 "); fmtDayTime(t, f, 53); t.line("");
+      for (int i = 0; i < 16; i++) {
+        int off = 69 + i * 9;
+        int es = getBits(f, off, 3), pl = getBits(f, off + 3, 6);
+        if (es == 0 && pl == 0) break;
+        t.add("%s %s\n", dcrText(DCR_prefecture, pl, tmp, sizeof(tmp)),
+              dcrText(DCR_seismic_intensity, es, tmp2, sizeof(tmp2)));
+      }
+      break;
+    }
+    case 4: {  // Nankai trough
+      t.line("南海トラフ地震に関する情報");
+      t.add("%s\n", dcrText(DCR_information_serial_code,
+                            getBits(f, 53, 4), tmp, sizeof(tmp)));
+      t.add("ページ %d/%d\n", getBits(f, 201, 6), getBits(f, 207, 6));
+      break;
+    }
+    case 5: {  // Tsunami
+      t.line("津波に関する情報");
+      addNotifications(t, f, 53);
+      t.add("%s\n", dcrText(DCR_tsunami_warning_code,
+                            getBits(f, 80, 4), tmp, sizeof(tmp)));
+      for (int i = 0; i < 5; i++) {
+        int off = 84 + i * 26;
+        if (getBits(f, off, 26) == 0) break;
+        int day = getBits(f, off, 1), h = getBits(f, off + 1, 5),
+            mi = getBits(f, off + 6, 6);
+        t.add("%s\n", dcrText(DCR_tsunami_forecast_region,
+                              getBits(f, off + 16, 10), tmp, sizeof(tmp)));
+        if (h <= 23 && mi <= 59)
+          t.add(" 到達予想 %s%02d:%02d UTC\n", day ? "翌日" : "", h, mi);
+        else
+          t.line(" 到達予想 既に到達か不明");
+        t.add(" 予想高さ %s\n", dcrText(DCR_tsunami_height,
+                                        getBits(f, off + 12, 4), tmp, sizeof(tmp)));
+      }
+      break;
+    }
+    case 6: {  // Northwest Pacific tsunami (English tables only)
+      t.line("北西太平洋津波情報");
+      t.add("%s\n", dcrText(DCR_tsunamigenic_potential_en,
+                            getBits(f, 53, 3), tmp, sizeof(tmp)));
+      for (int i = 0; i < 5; i++) {
+        int off = 56 + i * 28;
+        if (getBits(f, off, 28) == 0) break;
+        t.add("%s\n", dcrText(DCR_coastal_region_en,
+                              getBits(f, off + 21, 7), tmp, sizeof(tmp)));
+        t.add(" Height %s\n", dcrText(DCR_northwest_pacific_tsunami_height_en,
+                                      getBits(f, off + 12, 9), tmp, sizeof(tmp)));
+      }
+      break;
+    }
+    case 8: {  // Volcano
+      t.line("火山に関する情報");
+      t.add("%s\n", dcrText(DCR_volcano_name, getBits(f, 76, 12), tmp, sizeof(tmp)));
+      t.add("%s\n", dcrText(DCR_volcanic_warning_code,
+                            getBits(f, 69, 7), tmp, sizeof(tmp)));
+      t.add("活動時刻 "); fmtDayTime(t, f, 53); t.line("");
+      addLocalGovernments(t, f, 88, 5, 23);
+      break;
+    }
+    case 9: {  // Ash fall
+      t.line("降灰に関する情報");
+      t.add("%s %s\n", dcrText(DCR_volcano_name, getBits(f, 71, 12), tmp, sizeof(tmp)),
+            dcrText(DCR_ash_fall_warning_type, getBits(f, 69, 2), tmp2, sizeof(tmp2)));
+      t.add("活動時刻 "); fmtDayTime(t, f, 53); t.line("");
+      for (int i = 0; i < 4; i++) {
+        int off = 83 + i * 29;
+        if (getBits(f, off, 29) == 0) break;
+        t.add("%s %s\n",
+              dcrText(DCR_expected_ash_fall_time, getBits(f, off, 3), tmp, sizeof(tmp)),
+              dcrText(DCR_ash_fall_warning_code, getBits(f, off + 3, 3), tmp2, sizeof(tmp2)));
+        int lg = getBits(f, off + 6, 23);
+        if (lg) t.add("対象地域 %s\n", dcrText(DCR_local_government, lg, tmp, sizeof(tmp)));
+      }
+      break;
+    }
+    case 10: {  // Weather
+      t.line("気象に関する情報");
+      t.add("%s\n", dcrText(DCR_weather_warning_state,
+                            getBits(f, 53, 3), tmp, sizeof(tmp)));
+      for (int i = 0; i < 6; i++) {
+        int off = 56 + i * 24;
+        if (getBits(f, off, 24) == 0) break;
+        t.add("%s %s\n",
+              dcrText(DCR_weather_related_disaster_sub_category,
+                      getBits(f, off, 5), tmp, sizeof(tmp)),
+              dcrText(DCR_weather_forecast_region,
+                      getBits(f, off + 5, 19), tmp2, sizeof(tmp2)));
+      }
+      break;
+    }
+    case 11: {  // Flood
+      t.line("洪水に関する情報");
+      for (int i = 0; i < 3; i++) {
+        int off = 53 + i * 44;
+        if (getBits(f, off, 44) == 0) break;
+        t.add("%s\n%s\n",
+              dcrText(DCR_flood_forecast_region, getBits64(f, off + 4, 40), tmp, sizeof(tmp)),
+              dcrText(DCR_flood_warning_level, getBits(f, off, 4), tmp2, sizeof(tmp2)));
+      }
+      break;
+    }
+    case 12: {  // Typhoon
+      t.line("台風に関する情報");
+      t.add("%s %s\n", dcrText(DCR_typhoon_number, getBits(f, 87, 7), tmp, sizeof(tmp)),
+            dcrText(DCR_typhoon_reference_time_type, getBits(f, 69, 3), tmp2, sizeof(tmp2)));
+      t.add("基準時刻 "); fmtDayTime(t, f, 53); t.line("");
+      t.add("大きさ %s 強さ %s\n",
+            dcrText(DCR_typhoon_scale_category, getBits(f, 94, 4), tmp, sizeof(tmp)),
+            dcrText(DCR_typhoon_intensity_category, getBits(f, 98, 4), tmp2, sizeof(tmp2)));
+      t.add("位置 "); fmtLatLon(t, f, 102); t.line("");
+      t.add("中心気圧 %s\n", dcrText(DCR_typhoon_central_pressure,
+                                     getBits(f, 143, 11), tmp, sizeof(tmp)));
+      t.add("最大風速 %s\n", dcrText(DCR_typhoon_maximum_wind_speed,
+                                     getBits(f, 154, 7), tmp, sizeof(tmp)));
+      t.add("最大瞬間風速 %s\n", dcrText(DCR_typhoon_maximum_gust_wind_speed,
+                                         getBits(f, 161, 7), tmp, sizeof(tmp)));
+      break;
+    }
+    case 14: {  // Marine
+      t.line("海上に関する情報");
+      for (int i = 0; i < 8; i++) {
+        int off = 53 + i * 19;
+        int dw = getBits(f, off, 5), pl = getBits(f, off + 5, 14);
+        if (dw == 0 && pl == 0) break;
+        t.add("%s %s\n", dcrText(DCR_marine_warning_code, dw, tmp, sizeof(tmp)),
+              dcrText(DCR_marine_forecast_region, pl, tmp2, sizeof(tmp2)));
+      }
+      break;
+    }
+    default:
+      t.add("未対応カテゴリ %d\n", m.dc);
+      break;
+  }
+  t.add("\n受信 %lu秒前 衛星ID %d\n",
+        (unsigned long)((millis() - m.recvMs) / 1000), m.sat);
+  t.add("原文 %.32s\n%s\n", m.hex, m.hex + 32);
+}
+
+// One-line summary for the list, e.g. "海上風警報 釧路沖 ほか7件".
+static void buildSummary(const L1sMsg &m, char *out, int cap) {
+  char tmp[64], tmp2[64];
+  if (m.mt != 43) {
+    snprintf(out, cap, "DCX危機管理通報 MT%d", m.mt);
+    return;
+  }
+  const uint8_t *f = m.frame;
+  switch (m.dc) {
+    case 14: {
+      int n = 0, dw0 = 0, pl0 = 0;
+      for (int i = 0; i < 8; i++) {
+        int off = 53 + i * 19;
+        int dw = getBits(f, off, 5), pl = getBits(f, off + 5, 14);
+        if (dw == 0 && pl == 0) break;
+        if (n == 0) { dw0 = dw; pl0 = pl; }
+        n++;
+      }
+      if (n > 1)
+        snprintf(out, cap, "%s %s ほか%d件",
+                 dcrText(DCR_marine_warning_code, dw0, tmp, sizeof(tmp)),
+                 dcrText(DCR_marine_forecast_region, pl0, tmp2, sizeof(tmp2)), n - 1);
+      else
+        snprintf(out, cap, "%s %s",
+                 dcrText(DCR_marine_warning_code, dw0, tmp, sizeof(tmp)),
+                 dcrText(DCR_marine_forecast_region, pl0, tmp2, sizeof(tmp2)));
+      break;
+    }
+    case 1:
+      snprintf(out, cap, "緊急地震速報 %s",
+               dcrText(DCR_epicenter_and_hypocenter, getBits(f, 112, 10), tmp, sizeof(tmp)));
+      break;
+    case 2:
+      snprintf(out, cap, "震源 %s %s",
+               dcrText(DCR_epicenter_and_hypocenter, getBits(f, 112, 10), tmp, sizeof(tmp)),
+               dcrText(DCR_hypocenter_magnitude, getBits(f, 105, 7), tmp2, sizeof(tmp2)));
+      break;
+    case 5:
+      snprintf(out, cap, "津波 %s",
+               dcrText(DCR_tsunami_warning_code, getBits(f, 80, 4), tmp, sizeof(tmp)));
+      break;
+    case 8:
+    case 9:
+      snprintf(out, cap, "%s %s",
+               dcrText(DCR_volcano_name, getBits(f, m.dc == 8 ? 76 : 71, 12), tmp, sizeof(tmp)),
+               dcrText(DCR_disaster_category, m.dc, tmp2, sizeof(tmp2)));
+      break;
+    case 10:
+      snprintf(out, cap, "%s %s",
+               dcrText(DCR_weather_related_disaster_sub_category,
+                       getBits(f, 56, 5), tmp, sizeof(tmp)),
+               dcrText(DCR_weather_forecast_region, getBits(f, 61, 19), tmp2, sizeof(tmp2)));
+      break;
+    case 12:
+      snprintf(out, cap, "%s %s",
+               dcrText(DCR_typhoon_number, getBits(f, 87, 7), tmp, sizeof(tmp)),
+               dcrText(DCR_typhoon_intensity_category, getBits(f, 98, 4), tmp2, sizeof(tmp2)));
+      break;
+    default:
+      snprintf(out, cap, "%s %s",
+               dcrText(DCR_disaster_category, m.dc, tmp, sizeof(tmp)),
+               dcrText(DCR_information_type, m.infoType, tmp2, sizeof(tmp2)));
+      break;
+  }
+}
+
+// ---------------- dual UART sources ----------------
+struct Source {
+  HardwareSerial *ser;
+  const char *name;
+  int rx, tx;
+  char line[256];
+  int len;
+  uint32_t lastNmeaMs, sentences;
+  bool initSent;
+};
+static Source sources[2] = {
+  {&Serial1, "CAP", 15, 13, {0}, 0, 0, 0, false},
+  {&Serial2, "UNIT", 1, 2, {0}, 0, 0, 0, false},
+};
+static int srcMode = 0;      // 0 auto, 1 cap, 2 unit
+static int activeSrc = -1;
+
+static void sendInit(Source &s) {
+  // AT6668 L1S enable (URANUS6 V6.3.8.0+). Never send tracking-
+  // dropping configs such as PCAS04,7 / CFG-NAVX (see L1S-SPEC).
+  s.ser->print("$PCAS04,FF*29\r\n");
+  delay(30);
+  static const uint8_t cfgMsg[] = {0xBA, 0xCE, 0x04, 0x00, 0x06, 0x01, 0x4E,
+                                   0x19, 0x01, 0x00, 0x52, 0x19, 0x07, 0x01};
+  s.ser->write(cfgMsg, sizeof(cfgMsg));
+  delay(30);
+  s.ser->print("$PCAS06,0*1B\r\n");
+  s.initSent = true;
+}
+
+// ---------------- NMEA parsing ----------------
+static bool nmeaChecksumOk(const char *line) {
+  const char *star = strrchr(line, '*');
+  if (!star || strlen(star) < 3) return false;
+  uint8_t x = 0;
+  for (const char *p = line + 1; p < star; p++) x ^= (uint8_t)*p;
+  return x == (uint8_t)strtol(star + 1, nullptr, 16);
+}
+static int splitFields(char *buf, char *fields[], int maxF) {
+  int n = 0;
+  fields[n++] = buf;
+  for (char *p = buf; *p && n < maxF; p++) {
+    if (*p == ',') { *p = 0; fields[n++] = p + 1; }
+    if (*p == '*') { *p = 0; break; }
+  }
+  return n;
+}
+static int sysFromTalker(const char *t) {
+  if (!strncmp(t, "GP", 2)) return SYS_GPS;
+  if (!strncmp(t, "GL", 2)) return SYS_GLO;
+  if (!strncmp(t, "GA", 2)) return SYS_GAL;
+  if (!strncmp(t, "GB", 2) || !strncmp(t, "BD", 2)) return SYS_BDS;
+  if (!strncmp(t, "GQ", 2)) return SYS_QZSS;
+  return SYS_OTHER;
+}
+static void upsertSat(int sys, int prn, int elev, int azim, int cn0) {
+  if (prn <= 0) return;
+  Sat *slot = nullptr;
+  for (auto &s : sats) if (s.valid && s.sys == sys && s.prn == prn) slot = &s;
+  if (!slot) for (auto &s : sats) if (!s.valid) { slot = &s; break; }
+  if (!slot) slot = &sats[0];
+  slot->sys = sys; slot->prn = prn; slot->elev = elev;
+  slot->azim = azim; slot->cn0 = cn0; slot->seen = millis(); slot->valid = true;
+}
+static double nmeaCoord(const char *v, const char *hemi) {
+  if (!v || !*v) return 0;
+  double raw = atof(v);
+  int deg = (int)(raw / 100);
+  double out = deg + (raw - deg * 100) / 60.0;
+  if (hemi && (*hemi == 'S' || *hemi == 'W')) out = -out;
+  return out;
+}
+
+// CRC-24Q over the first 226 bits of the 250-bit frame.
+static uint32_t crc24q(const uint8_t frame[32]) {
+  uint32_t crc = 0;
+  for (int i = 0; i < 226; i++) {
+    int bit = (frame[i >> 3] >> (7 - (i & 7))) & 1;
+    int top = (crc >> 23) & 1;
+    crc = ((crc << 1) & 0xFFFFFF) ^ ((bit ^ top) ? 0x864CFB : 0);
+  }
+  return crc;
+}
+static void handleQzqsm(char *fields[], int nf) {
+  lastQzqsmMs = millis();
+  if (nf < 3 || !fields[1][0] || !fields[2][0]) return;  // heartbeat
+  const char *hex = fields[2];
+  if (strlen(hex) != 63) { l1sBad++; return; }
+  // 63 hex digits = 252 bits; drop the low 2 padding bits.
+  uint8_t frame[32] = {0};
+  for (int i = 0; i < 63; i++) {
+    char c = hex[i];
+    int v = (c >= '0' && c <= '9') ? c - '0'
+            : (c >= 'A' && c <= 'F') ? c - 'A' + 10
+            : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
+    if (v < 0) { l1sBad++; return; }
+    int bitPos = i * 4;
+    for (int b = 0; b < 4; b++) {
+      int p = bitPos + b;
+      if (p < 250 && (v & (8 >> b))) frame[p >> 3] |= 0x80 >> (p & 7);
+    }
+  }
+  int mt = getBits(frame, 8, 6);
+  uint32_t crcIn = getBits(frame, 226, 24);
+  if (crc24q(frame) != crcIn) { l1sBad++; return; }
+  bool nullMsg = true;
+  for (int i = 14; i < 226; i++)
+    if (getBits(frame, i, 1)) { nullMsg = false; break; }
+  lastFrameMs = millis();
+  if (nullMsg) { l1sNull++; return; }
+  // Dedup identical frames (rotation repeats every ~24 s).
+  int shown = l1sCount < 8 ? l1sCount : 8;
+  for (int i = 0; i < shown; i++)
+    if (!strcmp(l1sHist[i].hex, hex)) { l1sHist[i].recvMs = millis(); return; }
+  memmove(&l1sHist[1], &l1sHist[0], sizeof(L1sMsg) * 7);
+  L1sMsg &m = l1sHist[0];
+  memset(&m, 0, sizeof(m));
+  m.mt = mt; m.sat = atoi(fields[1]); m.recvMs = millis(); m.isNew = true;
+  memcpy(m.frame, frame, 32);
+  strncpy(m.hex, hex, sizeof(m.hex) - 1);
+  if (mt == 43) {
+    m.rc = getBits(frame, 14, 3);
+    m.dc = getBits(frame, 17, 4);
+    m.month = getBits(frame, 21, 4);
+    m.day = getBits(frame, 25, 5);
+    m.hour = getBits(frame, 30, 5);
+    m.minute = getBits(frame, 35, 6);
+    m.infoType = getBits(frame, 41, 2);
+  }
+  l1sCount++;
+  l1sSel = 0;
+}
+
+static void handleLine(Source &s, char *line) {
+  if (line[0] != '$' || !nmeaChecksumOk(line)) return;
+  s.lastNmeaMs = millis();
+  s.sentences++;
+  if (srcMode == 0 && activeSrc < 0) activeSrc = &s - sources;
+  bool isActive = (&s - sources) == activeSrc;
+  char buf[256];
+  strncpy(buf, line, sizeof(buf) - 1); buf[sizeof(buf) - 1] = 0;
+  if (strstr(buf, "SW=URANUS6")) {
+    const char *p = strstr(buf, "SW=");
+    if (p && isActive) { strncpy(fwVersion, p + 3, sizeof(fwVersion) - 1); }
+    return;
+  }
+  char *f[24];
+  int nf = splitFields(buf, f, 24);
+  if (nf < 1) return;
+  const char *type = f[0] + 3;  // skip $ + talker
+  if (!strcmp(f[0], "$QZQSM")) { if (isActive) handleQzqsm(f, nf); return; }
+  if (!isActive) return;
+  if (!strcmp(type, "GSV") && nf >= 4) {
+    int sys = sysFromTalker(f[0] + 1);
+    for (int i = 4; i + 3 < nf; i += 4) {
+      if (!f[i][0]) continue;
+      upsertSat(sys, atoi(f[i]), atoi(f[i + 1]), atoi(f[i + 2]),
+                f[i + 3][0] ? atoi(f[i + 3]) : 0);
+    }
+  } else if (!strcmp(type, "GGA") && nf >= 10) {
+    if (strlen(f[1]) >= 6)
+      snprintf(utcTime, sizeof(utcTime), "%.2s:%.2s:%.2s", f[1], f[1] + 2, f[1] + 4);
+    lat = nmeaCoord(f[2], f[3]);
+    lon = nmeaCoord(f[4], f[5]);
+    fixQuality = atoi(f[6]);
+    satsUsed = atoi(f[7]);
+    hdop = atof(f[8]);
+    alt = atof(f[9]);
+  } else if (!strcmp(type, "RMC") && nf >= 7) {
+    if (strlen(f[1]) >= 6)
+      snprintf(utcTime, sizeof(utcTime), "%.2s:%.2s:%.2s", f[1], f[1] + 2, f[1] + 4);
+    if (f[2][0] == 'A') { lat = nmeaCoord(f[3], f[4]); lon = nmeaCoord(f[5], f[6]); }
+  }
+}
+static void pollSource(Source &s) {
+  while (s.ser->available()) {
+    char c = s.ser->read();
+    if (c == '\n') {
+      s.line[s.len] = 0;
+      if (s.len > 0 && s.line[s.len - 1] == '\r') s.line[s.len - 1] = 0;
+      handleLine(s, s.line);
+      s.len = 0;
+    } else if (s.len < (int)sizeof(s.line) - 1) {
+      s.line[s.len++] = c;
+    } else {
+      s.len = 0;  // resync on overlong line
+    }
+  }
+}
+
+// ---------------- keyboard (TCA8418) ----------------
+// Event byte: bit7 set = press, clear = release; low 7 bits are the
+// 1-based key number. Remap follows the M5Cardputer library.
+static bool fnHeld = false;
+static bool kbdInit() {
+  Wire.begin(8, 9);
+  auto wr = [](uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(0x34); Wire.write(reg); Wire.write(val);
+    return Wire.endTransmission() == 0;
+  };
+  if (!wr(0x01, 0x00)) return false;        // CFG: defaults
+  wr(0x1D, 0x7F);                           // KP_GPIO1: 7 matrix rows
+  wr(0x1E, 0xFF);                           // KP_GPIO2: 8 matrix cols
+  wr(0x1F, 0x00);                           // KP_GPIO3: none
+  wr(0x01, 0x11);                           // CFG: KE_IEN | INT_CFG
+  return true;
+}
+// Physical key identity on the 4x14 grid.
+enum Key {
+  KEY_NONE, KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, KEY_TAB,
+  KEY_ESC, KEY_BKSP, KEY_SPACE, KEY_G, KEY_H, KEY_R, KEY_OTHER
+};
+static Key gridKey(int row, int col) {
+  if (row == 2 && col == 11) return KEY_UP;      // ; (Fn layer: up)
+  if (row == 3 && col == 10) return KEY_LEFT;    // , (Fn layer: left)
+  if (row == 3 && col == 11) return KEY_DOWN;    // . (Fn layer: down)
+  if (row == 3 && col == 12) return KEY_RIGHT;   // / (Fn layer: right)
+  if (row == 2 && col == 13) return KEY_ENTER;   // ok
+  if (row == 1 && col == 0) return KEY_TAB;
+  if (row == 0 && col == 0) return KEY_ESC;      // esc / `
+  if (row == 0 && col == 13) return KEY_BKSP;
+  if (row == 3 && col == 13) return KEY_SPACE;
+  if (row == 2 && col == 6) return KEY_G;        // g
+  if (row == 2 && col == 7) return KEY_H;        // h
+  if (row == 1 && col == 4) return KEY_R;        // r
+  return KEY_OTHER;
+}
+// Drain the event FIFO; call cb for each press. Fn state is tracked
+// from press/release of the Fn key (row2 col0).
+static void kbdPoll(void (*cb)(Key)) {
+  Wire.beginTransmission(0x34); Wire.write(0x02);  // INT_STAT
+  if (Wire.endTransmission(false) != 0) return;
+  if (Wire.requestFrom(0x34, 1) != 1) return;
+  if (!(Wire.read() & 0x01)) return;
+  for (int i = 0; i < 10; i++) {
+    Wire.beginTransmission(0x34); Wire.write(0x04);  // KEY_EVENT_A
+    if (Wire.endTransmission(false) != 0) break;
+    if (Wire.requestFrom(0x34, 1) != 1) break;
+    uint8_t ev = Wire.read();
+    if (ev == 0) break;
+    bool press = ev & 0x80;
+    int k = (ev & 0x7F) - 1;
+    if (k < 0) continue;
+    int tr = k / 10, tc = k % 10;
+    int row = tc % 4;
+    int col = tr * 2 + (tc > 3 ? 1 : 0);
+    if (row == 2 && col == 0) { fnHeld = press; continue; }  // Fn
+    if (press) cb(gridKey(row, col));
+  }
+  Wire.beginTransmission(0x34); Wire.write(0x02); Wire.write(0x01);
+  Wire.endTransmission();
+}
+
+// ---------------- UI ----------------
+static int page = 0;  // 0 L1S list, 1 sky, 2 bars, 3 status
+static const char *PAGE_NAME[4] = {"災危通報", "スカイプロット", "信号強度", "受信の状態"};
+static bool detailOpen = false;
+static int detailScroll = 0;
+static bool helpOpen = false;
+static char statusMsg[64] = "";
+
+static int countSys(int sys, int *bestCn0 = nullptr) {
+  int n = 0, best = 0;
+  uint32_t now = millis();
+  for (auto &s : sats)
+    if (s.valid && s.sys == sys && now - s.seen < 15000) {
+      n++; if (s.cn0 > best) best = s.cn0;
+    }
+  if (bestCn0) *bestCn0 = best;
+  return n;
+}
+static int bestCn0All() {
+  int best = 0;
+  uint32_t now = millis();
+  for (auto &s : sats)
+    if (s.valid && now - s.seen < 15000 && s.cn0 > best) best = s.cn0;
+  return best;
+}
+static void drawHeader() {
+  fillRect(0, 0, W, 18, C_PANEL);
+  drawText(4, 2, detailOpen ? "災危通報 詳細" : PAGE_NAME[page], C_TEXT, C_PANEL);
+  // signal bars from the strongest satellite C/N0
+  int best = bestCn0All();
+  int bars = best >= 42 ? 4 : best >= 36 ? 3 : best >= 30 ? 2 : best > 0 ? 1 : 0;
+  int bx = 150;
+  for (int i = 0; i < 4; i++) {
+    int h = 4 + i * 3;
+    fillRect(bx + i * 5, 15 - h, 3, h, i < bars ? C_TEXT : C_LINE);
+  }
+  char buf[16];
+  int jh = jstHour();
+  if (jh >= 0) snprintf(buf, sizeof(buf), "%02d:%.2s", jh, utcTime + 3);
+  else snprintf(buf, sizeof(buf), "--:--");
+  drawText(176, 2, buf, C_TEXT, C_PANEL);
+  // battery outline; fill from ADC G10 (divided by 2) when plausible
+  int mv = analogReadMilliVolts(10) * 2;
+  fillRect(218, 4, 16, 9, C_PANEL);
+  fillRect(218, 4, 16, 1, C_TEXT); fillRect(218, 12, 16, 1, C_TEXT);
+  fillRect(218, 4, 1, 9, C_TEXT); fillRect(233, 4, 1, 9, C_TEXT);
+  fillRect(235, 6, 2, 5, C_TEXT);
+  if (mv > 3000 && mv < 4500) {
+    int pct = (mv - 3300) * 100 / 900;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    fillRect(220, 6, 12 * pct / 100, 5, pct < 20 ? C_NEW : C_GOOD);
+  }
+  fillRect(0, 18, W, 1, C_LINE);
+}
+static void drawFooter(const char *s) {
+  fillRect(0, H - 16, W, 16, C_PANEL);
+  drawTextClip(4, H - 15, s, W - 8, C_DIM, C_PANEL);
+}
+static void drawBadge(int x, int y, const char *s, uint16_t col) {
+  int w = textWidth(s) + 6;
+  fillRect(x, y, w, 15, col);
+  drawText(x + 3, y + 1, s, 0xFFFF, col);
+}
+
+static void drawL1sList() {
+  int shown = l1sCount < 8 ? l1sCount : 8;
+  if (shown == 0) {
+    drawText(4, 30, "災危通報はまだ受信していません", C_DIM);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "QZQSMハートビート %s ヌル%d件",
+             lastQzqsmMs ? "受信中" : "未受信", l1sNull);
+    drawText(4, 50, buf, lastQzqsmMs ? C_GOOD : C_WARN);
+    drawText(4, 70, "屋外か窓際でみちびきを捕捉してください", C_DIM);
+    return;
+  }
+  if (l1sSel >= shown) l1sSel = shown - 1;
+  if (l1sSel < 0) l1sSel = 0;
+  // 3 rows visible, keep the selection in view
+  static int top = 0;
+  if (l1sSel < top) top = l1sSel;
+  if (l1sSel > top + 2) top = l1sSel - 2;
+  char tmp[64], buf[160];
+  for (int r = 0; r < 3 && top + r < shown; r++) {
+    int i = top + r;
+    const L1sMsg &m = l1sHist[i];
+    int y = 20 + r * 33;
+    uint16_t bg = i == l1sSel ? C_SEL : C_BG;
+    fillRect(0, y, W, 32, bg);
+    const char *cat = m.mt == 43
+        ? dcrText(DCR_disaster_category, m.dc, tmp, sizeof(tmp)) : "DCX";
+    drawBadge(4, y + 1, cat, C_BADGE);
+    int bx = 4 + textWidth(cat) + 9;
+    if (m.isNew) { drawBadge(bx, y + 1, "新", C_NEW); bx += textWidth("新") + 9; }
+    if (m.rc == 7) drawBadge(bx, y + 1, "訓練", C_WARN);
+    if (m.mt == 43) {
+      int jh = (m.hour + 9) % 24;
+      snprintf(buf, sizeof(buf), "%d/%d %02d:%02d", m.month, m.day, jh, m.minute);
+    } else {
+      snprintf(buf, sizeof(buf), "%lu分前",
+               (unsigned long)((millis() - m.recvMs) / 60000));
+    }
+    drawText(W - textWidth(buf) - 4, y + 1, buf, C_DIM, bg);
+    buildSummary(m, buf, sizeof(buf));
+    drawTextClip(4, y + 17, buf, W - 8, C_TEXT, bg);
+    fillRect(0, y + 32, W, 1, C_LINE);
+  }
+}
+
+// Wrap detail text into display lines (maxW px).
+static char detailText[4096];
+static char detailLineBuf[64][128];
+static int wrapDetail() {
+  int n = 0;
+  const char *p = detailText;
+  while (*p && n < 64) {
+    char *dst = detailLineBuf[n];
+    int o = 0, w = 0;
+    while (*p && *p != '\n') {
+      const char *start = p;
+      uint32_t cp = nextUtf8(p);
+      int cw = cp < 0x80 ? 8 : 15;
+      if (w + cw > W - 8) { p = start; break; }
+      while (start < p && o < 124) dst[o++] = *start++;
+      w += cw;
+    }
+    dst[o] = 0;
+    n++;
+    if (*p == '\n') p++;
+  }
+  return n;
+}
+static void drawDetail() {
+  int shown = l1sCount < 8 ? l1sCount : 8;
+  if (shown == 0) { detailOpen = false; return; }
+  buildDetail(l1sHist[l1sSel], detailText, sizeof(detailText));
+  int n = wrapDetail();
+  int visible = 6;
+  if (detailScroll > n - visible) detailScroll = n - visible;
+  if (detailScroll < 0) detailScroll = 0;
+  for (int i = 0; i < visible && detailScroll + i < n; i++)
+    drawTextClip(4, 22 + i * 16, detailLineBuf[detailScroll + i], W - 8, C_TEXT);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%d/%d行", detailScroll + 1, n);
+  drawText(W - textWidth(buf) - 4, H - 32, buf, C_DIM);
+}
+
+static void drawSky() {
+  int cx = 62, cy = 70, r = 46;
+  drawCircle(cx, cy, r, C_DIM);
+  drawCircle(cx, cy, r * 2 / 3, C_LINE);
+  drawCircle(cx, cy, r / 3, C_LINE);
+  drawLine(cx - r, cy, cx + r, cy, C_LINE);
+  drawLine(cx, cy - r, cx, cy + r, C_LINE);
+  drawText(cx - 4, cy - r - 15, "N", C_DIM);
+  uint32_t now = millis();
+  for (auto &s : sats) {
+    if (!s.valid || now - s.seen >= 15000 || s.elev > 90) continue;
+    float rr = r * (90 - s.elev) / 90.0f;
+    float a = s.azim * PI / 180.0f;
+    int x = cx + (int)(rr * sinf(a)), y = cy - (int)(rr * cosf(a));
+    uint16_t col = s.cn0 >= 35 ? SYS_COL[s.sys] : C_DIM;
+    fillRect(x - 3, y - 3, 7, 7, col);
+    char b[6]; snprintf(b, sizeof(b), "%d", s.prn);
+    drawText(x - textWidth(b) / 2, y - 6, b, 0x0000, col);
+  }
+  int x = 122, y = 24;
+  char buf[64];
+  snprintf(buf, sizeof(buf), "測位 %s 使用%d機", fixQuality > 0 ? "OK" : "NG", satsUsed);
+  drawText(x, y, buf, fixQuality > 0 ? C_GOOD : C_WARN); y += 16;
+  snprintf(buf, sizeof(buf), "HDOP %.1f", hdop);
+  drawText(x, y, buf, C_TEXT); y += 16;
+  for (int sys = 0; sys < SYS_QZSS + 1; sys++) {
+    int best; int n = countSys(sys, &best);
+    fillRect(x, y + 3, 8, 8, SYS_COL[sys]);
+    snprintf(buf, sizeof(buf), "%s %d機 %ddB", SYS_NAME[sys], n, best);
+    drawText(x + 12, y, buf, C_TEXT); y += 15;
+  }
+}
+static void drawBars() {
+  int y = 22;
+  uint32_t now = millis();
+  for (int sys = 0; sys < SYS_QZSS + 1 && y < H - 40; sys++) {
+    Sat *list[24]; int n = 0;
+    for (auto &s : sats)
+      if (s.valid && s.sys == sys && now - s.seen < 15000 && n < 24) list[n++] = &s;
+    for (int i = 0; i < n; i++)
+      for (int j = i + 1; j < n; j++)
+        if (list[j]->cn0 > list[i]->cn0) { Sat *t = list[i]; list[i] = list[j]; list[j] = t; }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%s %d", SYS_NAME[sys], n);
+    drawText(4, y, buf, SYS_COL[sys]);
+    int x = 52;
+    for (int i = 0; i < n && i < 12; i++) {
+      int hgt = list[i]->cn0 * 14 / 50;
+      if (hgt > 14) hgt = 14;
+      if (hgt < 1 && list[i]->cn0 > 0) hgt = 1;
+      fillRect(x, y + 14 - hgt, 9, hgt, list[i]->cn0 >= 35 ? SYS_COL[sys] : C_DIM);
+      x += 15;
+    }
+    y += 19;
+  }
+}
+static void drawStatus() {
+  char buf[96];
+  int y = 24;
+  snprintf(buf, sizeof(buf), "GPS接続 %s (Gキーで切替)",
+           srcMode == 0 ? "自動" : sources[srcMode - 1].name);
+  drawText(4, y, buf, C_TEXT); y += 16;
+  for (int i = 0; i < 2; i++) {
+    uint32_t age = sources[i].lastNmeaMs ? (millis() - sources[i].lastNmeaMs) / 1000 : 9999;
+    snprintf(buf, sizeof(buf), "%s RX G%d TX G%d %s%s",
+             sources[i].name, sources[i].rx, sources[i].tx,
+             age < 5 ? "受信中" : "無信号",
+             i == activeSrc ? " 使用中" : "");
+    drawText(4, y, buf, age < 5 ? C_GOOD : C_DIM); y += 16;
+  }
+  snprintf(buf, sizeof(buf), "緯度 %.6f 経度 %.6f", lat, lon);
+  drawTextClip(4, y, buf, W - 8, C_TEXT); y += 16;
+  snprintf(buf, sizeof(buf), "高度 %.1fm 測位%s 使用%d機", alt,
+           fixQuality > 0 ? "OK" : "NG", satsUsed);
+  drawText(4, y, buf, C_TEXT); y += 16;
+  snprintf(buf, sizeof(buf), "L1S 受信%d件 ヌル%d 不良%d", l1sCount, l1sNull, l1sBad);
+  drawText(4, y, buf, C_TEXT); y += 16;
+  if (fwVersion[0]) { drawText(4, y, fwVersion, C_DIM); y += 16; }
+  if (statusMsg[0]) drawTextClip(4, y, statusMsg, W - 8, C_WARN);
+}
+static void drawHelp() {
+  fillRect(14, 22, W - 28, 92, C_PANEL);
+  fillRect(14, 22, W - 28, 1, C_ACCENT);
+  int y = 26;
+  drawText(20, y, "キー操作", C_ACCENT, C_PANEL); y += 16;
+  const char *lines[] = {
+    "上下: 選択・スクロール",
+    "左右/Tab: 画面切替",
+    "Enter: 詳細を開く",
+    "Esc/Bksp: 戻る",
+    "G: GPS切替 H: 説明 R: 反転",
+  };
+  for (auto *s : lines) { drawText(20, y, s, C_TEXT, C_PANEL); y += 15; }
+}
+static void draw() {
+  fillRect(0, 0, W, H, C_BG);
+  drawHeader();
+  if (detailOpen) {
+    drawDetail();
+    drawFooter("上下:スクロール Esc:戻る");
+  } else {
+    switch (page) {
+      case 0: drawL1sList(); break;
+      case 1: drawSky(); break;
+      case 2: drawBars(); break;
+      default: drawStatus(); break;
+    }
+    if (page == 0) drawFooter("Enter:読む Tab:受信の状態 H:説明");
+    else drawFooter("左右/Tab:画面 G:GPS切替 H:説明");
+  }
+  if (helpOpen) drawHelp();
+}
+
+static void onKey(Key k) {
+  if (helpOpen) { helpOpen = false; draw(); return; }
+  if (detailOpen) {
+    if (k == KEY_UP) detailScroll--;
+    else if (k == KEY_DOWN) detailScroll++;
+    else if (k == KEY_ESC || k == KEY_BKSP || k == KEY_ENTER) detailOpen = false;
+    draw();
+    return;
+  }
+  switch (k) {
+    case KEY_UP:
+      if (page == 0 && l1sSel > 0) l1sSel--;
+      break;
+    case KEY_DOWN:
+      if (page == 0) l1sSel++;
+      break;
+    case KEY_LEFT:
+      page = (page + 3) % 4;
+      break;
+    case KEY_RIGHT:
+    case KEY_TAB:
+      page = (page + 1) % 4;
+      break;
+    case KEY_ENTER:
+      if (page == 0 && l1sCount > 0) {
+        detailOpen = true;
+        detailScroll = 0;
+        if (l1sSel < 8) l1sHist[l1sSel].isNew = false;
+      }
+      break;
+    case KEY_ESC:
+      page = 0;
+      break;
+    case KEY_G: {
+      srcMode = (srcMode + 1) % 3;
+      if (srcMode > 0) activeSrc = srcMode - 1;
+      snprintf(statusMsg, sizeof(statusMsg), "GPS接続: %s",
+               srcMode == 0 ? "自動" : sources[srcMode - 1].name);
+      break;
+    }
+    case KEY_H:
+      helpOpen = true;
+      break;
+    case KEY_R:
+      lcdFlip();
+      break;
+    default:
+      break;  // other keys do nothing (no accidental page change)
+  }
+  draw();
+}
+
+void setup() {
+  Serial.begin(115200);
+  lcdInit();
+  kbdInit();
+  for (auto &s : sources) {
+    s.ser->setRxBufferSize(4096);
+    s.ser->begin(115200, SERIAL_8N1, s.rx, s.tx);
+  }
+  delay(300);
+  for (auto &s : sources) sendInit(s);
+  draw();
+}
+
+void loop() {
+  for (auto &s : sources) pollSource(s);
+
+  uint32_t now = millis();
+  if (srcMode == 0) {
+    if (activeSrc >= 0 && now - sources[activeSrc].lastNmeaMs > 8000) {
+      int other = 1 - activeSrc;
+      if (now - sources[other].lastNmeaMs < 8000) activeSrc = other;
+    }
+  }
+  static uint32_t lastInitMs = 0;
+  if (now - lastInitMs > 60000 && (!lastQzqsmMs || now - lastQzqsmMs > 60000)) {
+    for (auto &s : sources) sendInit(s);
+    lastInitMs = now;
+  }
+
+  kbdPoll(onKey);
+
+  // Redraw pacing: GPS pages (sky/bars/status) refresh every 1s to follow
+  // the 1Hz NMEA stream; the L1S list/detail only need 5s (L1S frames
+  // arrive about every 4s) unless a new report lands. Key presses redraw
+  // immediately in onKey(). This avoids full-screen flicker and saves power.
+  static uint32_t lastDraw = 0;
+  static int lastCount = -1;
+  uint32_t interval = (page == 0 || detailOpen) ? 5000 : 1000;
+  if (now - lastDraw >= interval || l1sCount != lastCount) {
+    lastDraw = now;
+    lastCount = l1sCount;
+    draw();
+  }
+  delay(5);
+}
