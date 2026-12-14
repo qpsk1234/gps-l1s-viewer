@@ -28,6 +28,7 @@
 #include <Wire.h>
 #include <math.h>
 #include <stdarg.h>
+#include <Preferences.h>
 #include "font_subset.h"
 #include "dcr_tables.h"
 
@@ -103,24 +104,62 @@ static const uint16_t CAT_COL[16] = {
   0x9D34, 0xE8A4, 0xFDA8, 0xFD20, 0xF81F, 0x2DDF, 0x2DDF, 0x9D34,
   0xFD20, 0xBDF7, 0x2E36, 0x2DDF, 0x07FF, 0x9D34, 0x2E36, 0x9D34};
 
+// Off-screen framebuffer (240x135x2 = 64.8KB). All drawing goes
+// here first; flushDisplay() then sends only the rows that changed
+// since the previous frame, in one pass. The panel never shows the
+// intermediate clear/redraw steps, so the periodic refresh no
+// longer flickers, and unchanged frames are not sent at all.
+static uint16_t fb[W * H];
+static int rowDirtyMin[H], rowDirtyMax[H];
+static bool fbReady = false;
+static void markDirty(int x, int y, int w, int h) {
+  for (int r = y; r < y + h; r++) {
+    if (x < rowDirtyMin[r]) rowDirtyMin[r] = x;
+    if (x + w - 1 > rowDirtyMax[r]) rowDirtyMax[r] = x + w - 1;
+  }
+}
 static void fillRect(int x, int y, int w, int h, uint16_t col) {
   if (x < 0) { w += x; x = 0; }
   if (y < 0) { h += y; y = 0; }
   if (x + w > W) w = W - x;
   if (y + h > H) h = H - y;
   if (w <= 0 || h <= 0) return;
-  setWindow(x, y, w, h);
-  static uint8_t buf[480];
-  uint8_t hi = col >> 8, lo = col & 0xFF;
-  for (int i = 0; i < 240; i++) { buf[2 * i] = hi; buf[2 * i + 1] = lo; }
-  digitalWrite(PIN_DC, HIGH); digitalWrite(PIN_CS, LOW);
-  int total = w * h;
-  while (total > 0) {
-    int n = total > 240 ? 240 : total;
-    spi.writeBytes(buf, n * 2);
-    total -= n;
+  for (int r = y; r < y + h; r++)
+    for (int c = x; c < x + w; c++) fb[r * W + c] = col;
+  markDirty(x, y, w, h);
+}
+static void flushDisplay() {
+  static uint32_t lastHash = 0;
+  uint32_t hash = 2166136261u;
+  for (int i = 0; i < W * H; i++) { hash ^= fb[i]; hash *= 16777619u; }
+  if (fbReady && hash == lastHash) {  // nothing changed: send nothing
+    for (int r = 0; r < H; r++) { rowDirtyMin[r] = W; rowDirtyMax[r] = -1; }
+    return;
   }
-  digitalWrite(PIN_CS, HIGH);
+  lastHash = hash;
+  int y = 0;
+  static uint8_t buf[W * 2];
+  while (y < H) {
+    if (rowDirtyMax[y] < 0) { y++; continue; }
+    int x0 = rowDirtyMin[y], x1 = rowDirtyMax[y], y1 = y;
+    // merge following rows whose dirty span matches into one window
+    while (y1 + 1 < H && rowDirtyMin[y1 + 1] == x0 &&
+           rowDirtyMax[y1 + 1] == x1) y1++;
+    setWindow(x0, y, x1 - x0 + 1, y1 - y + 1);
+    digitalWrite(PIN_DC, HIGH); digitalWrite(PIN_CS, LOW);
+    for (int r = y; r <= y1; r++) {
+      int o = 0;
+      for (int c = x0; c <= x1; c++) {
+        uint16_t v = fb[r * W + c];
+        buf[o++] = v >> 8; buf[o++] = v & 0xFF;
+      }
+      spi.writeBytes(buf, o);
+    }
+    digitalWrite(PIN_CS, HIGH);
+    y = y1 + 1;
+  }
+  for (int r = 0; r < H; r++) { rowDirtyMin[r] = W; rowDirtyMax[r] = -1; }
+  fbReady = true;
 }
 static void drawPixel(int x, int y, uint16_t col) { fillRect(x, y, 1, 1, col); }
 static void drawLine(int x0, int y0, int x1, int y1, uint16_t col) {
@@ -177,21 +216,15 @@ static void drawText(int x, int y, const char *s, uint16_t col, uint16_t bg = C_
     uint32_t cp = nextUtf8(s);
     int cw = cp < 0x80 ? 8 : 15;
     const FontGlyph *g = findGlyph(cp);
-    if (g) {
+    if (g && x >= 0 && y >= 0 && y + 14 <= H) {
       int gw = cp < 0x80 ? 8 : 14;
-      setWindow(x, y, gw, 14);
-      static uint8_t buf[14 * 14 * 2];
-      int o = 0;
+      if (x + gw > W) gw = W - x;
       for (int row = 0; row < 14; row++) {
         uint16_t bits = pgm_read_word(&g->rows[row]);
-        for (int px = 0; px < gw; px++) {
-          uint16_t c = (bits & (0x8000 >> px)) ? col : bg;
-          buf[o++] = c >> 8; buf[o++] = c & 0xFF;
-        }
+        for (int px = 0; px < gw; px++)
+          fb[(y + row) * W + x + px] = (bits & (0x8000 >> px)) ? col : bg;
       }
-      digitalWrite(PIN_DC, HIGH); digitalWrite(PIN_CS, LOW);
-      spi.writeBytes(buf, o);
-      digitalWrite(PIN_CS, HIGH);
+      markDirty(x, y, gw, 14);
     }
     x += cw;
     if (x > W) break;
@@ -245,7 +278,7 @@ struct L1sMsg {
 static L1sMsg l1sHist[8];
 static int l1sCount = 0;             // total non-null frames received
 static int l1sNull = 0, l1sBad = 0;
-static uint32_t lastQzqsmMs = 0, lastFrameMs = 0;
+static uint32_t lastQzqsmMs = 0, lastFrameMs = 0, lastGsvMs = 0;
 static int l1sSel = 0;
 
 static int getBits(const uint8_t *f, int start, int n) {
@@ -627,6 +660,15 @@ static void sendInit(Source &s) {
   // dropping configs such as PCAS04,7 / CFG-NAVX (see L1S-SPEC).
   s.ser->print("$PCAS04,FF*29\r\n");
   delay(30);
+  // Sentence selection (PCAS03 field order: GGA,GLL,GSA,GSV,RMC,VTG,
+  // ZDA,ANT,...): GGA+GSA+GSV+RMC on. This matters because the
+  // Meshtastic firmware sets the same module to GGA+RMC only
+  // (PCAS03,1,0,0,0,1,...) and the module keeps that selection, so
+  // without re-enabling GSV here the sky plot / satellite counts
+  // stay empty even though position and L1S work. Sentence
+  // selection does not drop tracking (verified on U190).
+  s.ser->print("$PCAS03,1,0,1,1,1,0,0,0,0,0,,,0,0*02\r\n");
+  delay(30);
   static const uint8_t cfgMsg[] = {0xBA, 0xCE, 0x04, 0x00, 0x06, 0x01, 0x4E,
                                    0x19, 0x01, 0x00, 0x52, 0x19, 0x07, 0x01};
   s.ser->write(cfgMsg, sizeof(cfgMsg));
@@ -758,6 +800,7 @@ static void handleLine(Source &s, char *line) {
   if (!strcmp(f[0], "$QZQSM")) { if (isActive) handleQzqsm(f, nf); return; }
   if (!isActive) return;
   if (!strcmp(type, "GSV") && nf >= 4) {
+    lastGsvMs = millis();
     int sys = sysFromTalker(f[0] + 1);
     for (int i = 4; i + 3 < nf; i += 4) {
       if (!f[i][0]) continue;
@@ -815,7 +858,7 @@ static bool kbdInit() {
 // Physical key identity on the 4x14 grid.
 enum Key {
   KEY_NONE, KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, KEY_TAB,
-  KEY_ESC, KEY_BKSP, KEY_SPACE, KEY_G, KEY_H, KEY_R, KEY_OTHER
+  KEY_ESC, KEY_BKSP, KEY_SPACE, KEY_G, KEY_H, KEY_R, KEY_S, KEY_OTHER
 };
 static Key gridKey(int row, int col) {
   if (row == 2 && col == 11) return KEY_UP;      // ; (Fn layer: up)
@@ -830,6 +873,7 @@ static Key gridKey(int row, int col) {
   if (row == 2 && col == 6) return KEY_G;        // g
   if (row == 2 && col == 7) return KEY_H;        // h
   if (row == 1 && col == 4) return KEY_R;        // r
+  if (row == 2 && col == 2) return KEY_S;        // s
   return KEY_OTHER;
 }
 // Drain the event FIFO; call cb for each press. Fn state is tracked
@@ -859,8 +903,31 @@ static void kbdPoll(void (*cb)(Key)) {
 }
 
 // ---------------- UI ----------------
-static int page = 0;  // 0 L1S list, 1 sky, 2 bars, 3 status
-static const char *PAGE_NAME[4] = {"災危通報", "スカイプロット", "信号強度", "受信の状態"};
+static int page = 0;  // 0 L1S list, 1 sky, 2 bars, 3 status, 4 settings
+static const char *PAGE_NAME[5] = {"災危通報", "スカイプロット", "信号強度",
+                                   "受信の状態", "設定"};
+// Display refresh intervals (the module itself outputs at 1Hz;
+// these control how often the screen reflects new information).
+static const uint32_t GPS_INTERVALS[] = {500, 1000, 2000, 5000, 10000};
+static const uint32_t L1S_INTERVALS[] = {1000, 2000, 5000, 10000, 30000};
+static int gpsIntervalIdx = 1;  // 1s
+static int l1sIntervalIdx = 2;  // 5s
+static int settingsSel = 0;
+static Preferences prefs;
+static void loadSettings() {
+  prefs.begin("gpsl1s", true);
+  gpsIntervalIdx = prefs.getInt("gpsIdx", 1);
+  l1sIntervalIdx = prefs.getInt("l1sIdx", 2);
+  prefs.end();
+  if (gpsIntervalIdx < 0 || gpsIntervalIdx > 4) gpsIntervalIdx = 1;
+  if (l1sIntervalIdx < 0 || l1sIntervalIdx > 4) l1sIntervalIdx = 2;
+}
+static void saveSettings() {
+  prefs.begin("gpsl1s", false);
+  prefs.putInt("gpsIdx", gpsIntervalIdx);
+  prefs.putInt("l1sIdx", l1sIntervalIdx);
+  prefs.end();
+}
 static bool detailOpen = false;
 static int detailScroll = 0;
 static bool helpOpen = false;
@@ -893,8 +960,8 @@ static void drawRail() {
   fillRect(0, 0, 22, H, C_RAIL);
   drawText(4, 4, "QZ", C_ACCENT, C_RAIL);
   drawText(4, 18, "L1S", C_DIM, C_RAIL);
-  for (int i = 0; i < 4; i++) {
-    int cy = 52 + i * 20;
+  for (int i = 0; i < 5; i++) {
+    int cy = 46 + i * 18;
     if (i == page && !detailOpen) {
       fillRect(6, cy - 5, 10, 10, C_ACCENT);
       char b[2] = {(char)('1' + i), 0};
@@ -1059,19 +1126,17 @@ static void drawSky() {
     char b[6]; snprintf(b, sizeof(b), "%d", s.prn);
     drawText(x - textWidth(b) / 2, y - 6, b, 0x0000, col);
   }
-  int x = 140, y = 26;
+  int x = 140, y = 25;
   char buf[64];
   snprintf(buf, sizeof(buf), "測位 %s", fixQuality > 0 ? "OK" : "NG");
   drawText(x, y, buf, fixQuality > 0 ? C_GOOD : C_WARN); y += 14;
-  snprintf(buf, sizeof(buf), "使用 %d機", satsUsed);
-  drawText(x, y, buf, C_TEXT); y += 14;
-  snprintf(buf, sizeof(buf), "HDOP %.1f", hdop);
-  drawText(x, y, buf, C_DIM); y += 15;
+  snprintf(buf, sizeof(buf), "%d機 HDOP %.1f", satsUsed, hdop);
+  drawText(x, y, buf, C_TEXT); y += 17;
   for (int sys = 0; sys < SYS_QZSS + 1; sys++) {
     int best; int n = countSys(sys, &best);
     fillRect(x, y + 3, 8, 8, SYS_COL[sys]);
     snprintf(buf, sizeof(buf), "%s %d機 %ddB", SYS_NAME[sys], n, best);
-    drawText(x + 12, y, buf, C_TEXT); y += 13;
+    drawText(x + 12, y, buf, C_TEXT); y += 12;
   }
 }
 static void drawBars() {
@@ -1123,6 +1188,27 @@ static void drawStatus() {
   if (fwVersion[0]) drawText(CX + 9, y, fwVersion, C_DIM, C_CARD);
   if (statusMsg[0]) drawTextClip(CX, H - 31, statusMsg, CW, C_WARN);
 }
+static void drawSettings() {
+  drawCard(25, 74, C_TEAL, false);
+  const char *labels[2] = {"GPS画面の更新間隔", "災危通報の更新間隔"};
+  uint32_t vals[2] = {GPS_INTERVALS[gpsIntervalIdx],
+                      L1S_INTERVALS[l1sIntervalIdx]};
+  char buf[64];
+  for (int i = 0; i < 2; i++) {
+    int y = 32 + i * 32;
+    bool sel = i == settingsSel;
+    if (sel) fillRect(CX + 6, y - 3, CW - 12, 24, C_SEL);
+    drawText(CX + 12, y, labels[i], sel ? C_TEXT : C_DIM,
+             sel ? C_SEL : C_CARD);
+    if (vals[i] < 1000)
+      snprintf(buf, sizeof(buf), "< %.1f秒 >", vals[i] / 1000.0);
+    else
+      snprintf(buf, sizeof(buf), "< %lu秒 >", (unsigned long)(vals[i] / 1000));
+    drawText(W - textWidth(buf) - 12, y, buf, C_ACCENT,
+             sel ? C_SEL : C_CARD);
+  }
+  drawTextClip(CX, 102, "設定は保存され、次回起動時も有効です", CW, C_DIM);
+}
 static void drawHelp() {
   fillRect(34, 24, W - 44, 88, C_CARD);
   fillRect(34, 24, 4, 88, C_ACCENT);
@@ -1133,7 +1219,8 @@ static void drawHelp() {
     "左右/Tab: 画面切替",
     "Enter: 詳細を開く",
     "Esc/Bksp: 戻る",
-    "G: GPS切替 H: 説明 R: 反転",
+    "G: GPS切替 S: 設定 H: 説明",
+    "R: 画面反転",
   };
   for (auto *s : lines) { drawText(46, y, s, C_TEXT, C_CARD); y += 14; }
 }
@@ -1148,12 +1235,15 @@ static void draw() {
       case 0: drawL1sList(); break;
       case 1: drawSky(); break;
       case 2: drawBars(); break;
-      default: drawStatus(); break;
+      case 3: drawStatus(); break;
+      default: drawSettings(); break;
     }
     if (page == 0) drawFooter("Enter 詳細 / Tab 画面 / H 説明");
+    else if (page == 4) drawFooter("上下 項目 / 左右 変更 / Tab 画面");
     else drawFooter("左右・Tab 画面 / G GPS / H 説明");
   }
   if (helpOpen) drawHelp();
+  flushDisplay();
 }
 
 static void onKey(Key k) {
@@ -1168,16 +1258,29 @@ static void onKey(Key k) {
   switch (k) {
     case KEY_UP:
       if (page == 0 && l1sSel > 0) l1sSel--;
+      else if (page == 4 && settingsSel > 0) settingsSel--;
       break;
     case KEY_DOWN:
       if (page == 0) l1sSel++;
+      else if (page == 4 && settingsSel < 1) settingsSel++;
       break;
     case KEY_LEFT:
-      page = (page + 3) % 4;
+      if (page == 4) {
+        int &idx = settingsSel == 0 ? gpsIntervalIdx : l1sIntervalIdx;
+        if (idx > 0) { idx--; saveSettings(); }
+      } else page = (page + 4) % 5;
       break;
     case KEY_RIGHT:
+      if (page == 4) {
+        int &idx = settingsSel == 0 ? gpsIntervalIdx : l1sIntervalIdx;
+        if (idx < 4) { idx++; saveSettings(); }
+      } else page = (page + 1) % 5;
+      break;
     case KEY_TAB:
-      page = (page + 1) % 4;
+      page = (page + 1) % 5;
+      break;
+    case KEY_S:
+      page = 4;
       break;
     case KEY_ENTER:
       if (page == 0 && l1sCount > 0) {
@@ -1210,6 +1313,8 @@ static void onKey(Key k) {
 
 void setup() {
   Serial.begin(115200);
+  for (int r = 0; r < H; r++) { rowDirtyMin[r] = W; rowDirtyMax[r] = -1; }
+  loadSettings();
   lcdInit();
   kbdInit();
   for (auto &s : sources) {
@@ -1232,20 +1337,28 @@ void loop() {
     }
   }
   static uint32_t lastInitMs = 0;
-  if (now - lastInitMs > 60000 && (!lastQzqsmMs || now - lastQzqsmMs > 60000)) {
+  bool qzqsmStale = !lastQzqsmMs || now - lastQzqsmMs > 60000;
+  // If NMEA is flowing but GSV never arrives, the module is probably
+  // still on a GGA+RMC-only sentence selection left by other
+  // firmware; re-send init (which re-enables GSV) at most every 30s.
+  bool gsvMissing = activeSrc >= 0 && now > 15000 &&
+                    (!lastGsvMs || now - lastGsvMs > 20000);
+  if ((now - lastInitMs > 60000 && qzqsmStale) ||
+      (now - lastInitMs > 30000 && gsvMissing)) {
     for (auto &s : sources) sendInit(s);
     lastInitMs = now;
   }
 
   kbdPoll(onKey);
 
-  // Redraw pacing: GPS pages (sky/bars/status) refresh every 1s to follow
-  // the 1Hz NMEA stream; the L1S list/detail only need 5s (L1S frames
-  // arrive about every 4s) unless a new report lands. Key presses redraw
-  // immediately in onKey(). This avoids full-screen flicker and saves power.
+  // Redraw pacing from the settings page (defaults: GPS pages 1s,
+  // L1S list/detail 5s). New reports and key presses redraw
+  // immediately; flushDisplay() skips unchanged frames.
   static uint32_t lastDraw = 0;
   static int lastCount = -1;
-  uint32_t interval = (page == 0 || detailOpen) ? 5000 : 1000;
+  uint32_t interval = (page == 0 || detailOpen)
+                          ? L1S_INTERVALS[l1sIntervalIdx]
+                          : GPS_INTERVALS[gpsIntervalIdx];
   if (now - lastDraw >= interval || l1sCount != lastCount) {
     lastDraw = now;
     lastCount = l1sCount;
